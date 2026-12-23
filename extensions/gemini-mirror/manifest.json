@@ -1,0 +1,13 @@
+{
+  "id": "gemini-mirror",
+  "name": "Gemini 网页端镜像",
+  "version": "5.4.1",
+  "author": "Local",
+  "description": "100% 纯原生 .db 版：支持侧边栏实时推送、全链路状态面板（固定/临时隧道 + 延迟 + 日志）、一键热重载内核。",
+  "entry": "index.js",
+  "defaultEnabled": true,
+  "capabilities": [
+    "overlay",
+    "events"
+  ]
+}
