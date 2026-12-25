@@ -53,7 +53,7 @@ export function codeModeToolDefinitions(holdMs: number): ExposedMcpTool[] {
       name: "execute",
       description: [
         "Execute an async JavaScript snippet in the local workspace to batch multiple tool calls in one round trip.",
-        "Available globals: `tools.read_file(args)`, `tools.write_file(args)`, `tools.edit_file(args)`, `tools.run_command(args)`, `tools.manage_task(args)` (each returns `{ text, isError, content }`), `console.log(...)`, `sleep(ms)`, `fetch`, `Buffer`, `URL`.",
+        "Available globals: `tools.read_file(args)`, `tools.write_file(args)`, `tools.edit_file(args)`, `tools.run_command(args)`, `tools.manage_task(args)`, `tools.agy_get_context(args)` (each returns `{ text, isError, content }`), `console.log(...)`, `sleep(ms)`, `fetch`, `Buffer`, `URL`.",
         `Use \`return <value>\` to return JSON-serializable data. Holds up to ${holdSec}s; if still running, returns \`execution_id\` for \`poll_execution\`.`,
       ].join(" "),
       inputSchema: cleanGeminiToolSchema({
@@ -117,6 +117,7 @@ export class CodeModeManager {
   constructor(
     private readonly bridge: AgyBridge,
     private readonly defaultHoldMs: number,
+    private readonly extraToolHandler?: (name: string, args: Record<string, unknown>) => BridgeToolCallResult | Promise<BridgeToolCallResult> | undefined,
   ) {}
 
   isCodeModeTool(name: string): boolean {
@@ -269,7 +270,8 @@ export class CodeModeManager {
         throw new Error(`Code Mode script exceeded limit of ${MAX_CALLS_PER_SCRIPT} tool calls.`);
       }
       const t0 = Date.now();
-      const res = await this.bridge.callTool(execution.mcpSessionId, toolName, toolArgs);
+      const extraRes = this.extraToolHandler ? await this.extraToolHandler(toolName, toolArgs) : undefined;
+      const res = extraRes ?? await this.bridge.callTool(execution.mcpSessionId, toolName, toolArgs);
       const durationMs = Date.now() - t0;
       const text = res.content
         .map((c) => (c.type === "text" ? c.text : ""))
@@ -300,6 +302,7 @@ export class CodeModeManager {
       edit_file: makeToolWrapper("edit_file"),
       run_command: makeToolWrapper("run_command"),
       manage_task: makeToolWrapper("manage_task"),
+      agy_get_context: makeToolWrapper("agy_get_context"),
     });
 
     const sleep = (ms: number) =>

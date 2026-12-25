@@ -161,8 +161,23 @@ export class MirrorStore {
   private activeConvId: string | undefined;
   private activeTurnByConv = new Map<string, string>();
   private lastMarkMsByConv = new Map<string, number>();
+  private sessionConvMap = new Map<string, string>();
+  private pendingToolsBySession = new Map<string, Array<{
+    tempId: number;
+    mcpSessionId: string;
+    toolName: string;
+    summary: string;
+    outputPreview: string;
+    toolStatus: "running" | "done" | "error";
+    durationMs: number;
+    thinkMs: number;
+    createdAt: string;
+    startedAtMs: number;
+  }>>();
+  private nextPendingToolId = -1;
   private pendingReloads = new Map<string, { timer: ReturnType<typeof setTimeout>; payload: MirrorPushPayload }>();
   private readonly reloadQuietMs = 7000;
+  private readonly pendingToolTtlMs = 15 * 60 * 1000;
 
   constructor(stateDir: string) {
     this.database = openDatabase(stateDir);
@@ -170,6 +185,63 @@ export class MirrorStore {
       .prepare("select id from mirror_conversations order by updated_at desc limit 1")
       .get() as { id: string } | undefined;
     this.activeConvId = latest?.id;
+  }
+
+  private prunePendingTools(): void {
+    const cutoff = Date.now() - this.pendingToolTtlMs;
+    for (const [sid, list] of this.pendingToolsBySession.entries()) {
+      const kept = list.filter((t) => t.startedAtMs >= cutoff);
+      if (kept.length === 0) this.pendingToolsBySession.delete(sid);
+      else if (kept.length !== list.length) this.pendingToolsBySession.set(sid, kept);
+    }
+  }
+
+  private isConvExpectingReply(convId: string): boolean {
+    try {
+      const row = this.database.sqlite
+        .prepare("select role, kind from mirror_events where conv_id = ? order by id desc limit 1")
+        .get(convId) as { role?: string; kind?: string } | undefined;
+      if (!row) return false;
+      // Only attach live tools directly when a user turn is actively open (never after a finished assistant reply)
+      return row.role === "user" || row.kind === "tool";
+    } catch {
+      return false;
+    }
+  }
+
+  private flushPendingToolsToConv(convId: string, turnId: string, mcpSessionId?: string): number {
+    this.prunePendingTools();
+    const sid = (mcpSessionId || "").trim();
+    if (!sid) return 0;
+    const list = this.pendingToolsBySession.get(sid);
+    if (!list || list.length === 0) return 0;
+
+    const doneTools = list.filter((t) => t.toolStatus !== "running");
+    const stillRunning = list.filter((t) => t.toolStatus === "running");
+    if (stillRunning.length > 0) this.pendingToolsBySession.set(sid, stillRunning);
+    else this.pendingToolsBySession.delete(sid);
+
+    let flushed = 0;
+    for (const t of doneTools) {
+      const mergedContent = t.outputPreview
+        ? `${t.summary}\n---\n${t.outputPreview}`
+        : t.summary;
+      this.insertEvent({
+        convId,
+        turnId,
+        mcpSessionId: t.mcpSessionId,
+        role: "tool",
+        kind: "tool",
+        content: mergedContent,
+        thinkMs: t.thinkMs,
+        toolName: t.toolName,
+        toolStatus: t.toolStatus,
+        durationMs: t.durationMs,
+        createdAt: t.createdAt,
+      });
+      flushed += 1;
+    }
+    return flushed;
   }
 
   markMcpActivity(): void {
@@ -289,8 +361,9 @@ export class MirrorStore {
     toolName?: string;
     toolStatus?: string;
     durationMs?: number;
+    createdAt?: string;
   }): MirrorEvent {
-    const now = new Date().toISOString();
+    const now = params.createdAt || new Date().toISOString();
     const res = this.database.sqlite
       .prepare(
         `insert into mirror_events
@@ -342,7 +415,9 @@ export class MirrorStore {
     userMessage?: string;
     assistantReply?: string;
     thoughtSummary?: string;
+    mcpSessionId?: string;
   }): MirrorConversation {
+    const sid = (input.mcpSessionId || "").trim();
     const linkedTitle = (input.linkedTitle || "").trim().slice(0, 180);
     const linkedCascadeId = (input.linkedCascadeId || "").trim().slice(0, 100);
     if (linkedTitle) {
@@ -351,12 +426,14 @@ export class MirrorStore {
         this.database.sqlite
           .prepare("update mirror_conversations set linked_title = ?, linked_cascade_id = case when ? != '' then ? else linked_cascade_id end, input_locked = 1 where id = ?")
           .run(linkedTitle, linkedCascadeId, linkedCascadeId, existingId);
+        if (sid) this.sessionConvMap.set(sid, existingId);
         if (input.userMessage || input.assistantReply) {
           this.appendMessage({
             convId: existingId,
             userMessage: input.userMessage,
             assistantReply: input.assistantReply,
             thoughtSummary: input.thoughtSummary,
+            mcpSessionId: sid,
           });
         }
         return this.getConversationSummary(existingId)!;
@@ -373,6 +450,7 @@ export class MirrorStore {
       )
       .run(id, title, linkedTitle, linkedCascadeId, now, now);
     this.activeConvId = id;
+    if (sid) this.sessionConvMap.set(sid, id);
     this.lastMarkMsByConv.set(id, Date.now());
 
     const conv: MirrorConversation = {
@@ -394,6 +472,7 @@ export class MirrorStore {
       this.insertEvent({
         convId: id,
         turnId,
+        mcpSessionId: sid,
         role: "user",
         kind: "message",
         content: input.userMessage.trim(),
@@ -402,17 +481,23 @@ export class MirrorStore {
     }
     const hasReply = Boolean(input.assistantReply && input.assistantReply.trim());
     if (hasReply) {
+      // Attach any staged tools from this same MCP session BEFORE the final assistant reply
+      this.flushPendingToolsToConv(id, turnId, sid);
       this.insertEvent({
         convId: id,
         turnId,
+        mcpSessionId: sid,
         role: "assistant",
         kind: "message",
         content: input.assistantReply!.trim(),
         thoughtSummary: (input.thoughtSummary || "").trim(),
         thinkMs: this.computeThinkGapMs(id),
       });
+      this.syncToNativeDb(id, { notifyReload: true });
+    } else if (input.userMessage && input.userMessage.trim()) {
+      // Create native .db shell with initial user prompt, no trailing tools
+      this.syncToNativeDb(id, { notifyReload: false });
     }
-    this.syncToNativeDb(id, { notifyReload: hasReply });
     this.syncHistoryMarkdown(id);
     return this.getConversationSummary(id) ?? conv;
   }
@@ -423,20 +508,30 @@ export class MirrorStore {
     userMessage?: string;
     assistantReply?: string;
     thoughtSummary?: string;
+    mcpSessionId?: string;
   }): { convId: string; added: number } {
+    const sid = (input.mcpSessionId || "").trim();
     let targetId = input.convId?.trim();
     if (!targetId && input.linkedTitle?.trim()) {
       const found = this.findByLinkedTitle(input.linkedTitle);
-      targetId = found ?? this.createConversation({ title: input.linkedTitle.trim(), linkedTitle: input.linkedTitle.trim() }).id;
+      targetId = found ?? this.createConversation({
+        title: input.linkedTitle.trim(),
+        linkedTitle: input.linkedTitle.trim(),
+        mcpSessionId: sid,
+      }).id;
+    }
+    if (!targetId && sid && this.sessionConvMap.has(sid)) {
+      targetId = this.sessionConvMap.get(sid);
     }
     if (targetId) {
       const exists = this.database.sqlite
-        .prepare("select id from mirror_conversations where id = ?")
-        .get(targetId) as { id: string } | undefined;
-      if (!exists) targetId = this.ensureActiveConv();
+        .prepare("select id from mirror_conversations where id = ? or linked_cascade_id = ? order by updated_at desc limit 1")
+        .get(targetId, targetId) as { id: string } | undefined;
+      targetId = exists ? exists.id : this.ensureActiveConv();
     } else {
       targetId = this.ensureActiveConv();
     }
+    if (sid) this.sessionConvMap.set(sid, targetId);
 
     let added = 0;
     const hasUser = Boolean(input.userMessage && input.userMessage.trim());
@@ -446,6 +541,7 @@ export class MirrorStore {
       this.insertEvent({
         convId: targetId,
         turnId,
+        mcpSessionId: sid,
         role: "user",
         kind: "message",
         content: input.userMessage!.trim(),
@@ -455,9 +551,12 @@ export class MirrorStore {
     }
     const hasReply = Boolean(input.assistantReply && input.assistantReply.trim());
     if (hasReply) {
+      // Flush staged tools from this session BEFORE final assistant reply so reply is always last
+      added += this.flushPendingToolsToConv(targetId, turnId, sid);
       this.insertEvent({
         convId: targetId,
         turnId,
+        mcpSessionId: sid,
         role: "assistant",
         kind: "message",
         content: input.assistantReply!.trim(),
@@ -467,7 +566,10 @@ export class MirrorStore {
       added += 1;
     }
     if (added > 0) {
-      this.syncToNativeDb(targetId, { notifyReload: hasReply });
+      // Sync to native .db on assistant reply (or standalone user message when no reply yet)
+      if (hasReply || hasUser) {
+        this.syncToNativeDb(targetId, { notifyReload: hasReply });
+      }
       this.syncHistoryMarkdown(targetId);
     }
     return { convId: targetId, added };
@@ -564,22 +666,51 @@ export class MirrorStore {
 
   startToolEvent(toolName: string, summary: string, mcpSessionId?: string): { convId: string; eventId: number } {
     this.markMcpActivity();
-    const convId = this.ensureActiveConv();
-    const turnId = this.currentTurnId(convId, false);
-    const thinkMs = this.computeThinkGapMs(convId);
-    const ev = this.insertEvent({
-      convId,
-      turnId,
-      mcpSessionId: (mcpSessionId || "").trim().slice(0, 64),
-      role: "tool",
-      kind: "tool",
-      content: summary.slice(0, 1500),
-      thinkMs,
-      toolName,
-      toolStatus: "running",
-      durationMs: 0,
-    });
-    return { convId, eventId: ev.id };
+    this.prunePendingTools();
+    const sid = (mcpSessionId || "").trim().slice(0, 64);
+    const boundConvId = sid ? this.sessionConvMap.get(sid) : undefined;
+
+    // Only attach live tool directly to a conversation if THIS MCP session is bound to it
+    // AND that conversation currently has an open user turn expecting an assistant reply.
+    // Otherwise stage in memory by mcpSessionId so unrelated/new-chat tools NEVER pollute
+    // the tail of a previously finished conversation in native .db!
+    if (boundConvId && this.isConvExpectingReply(boundConvId)) {
+      const turnId = this.currentTurnId(boundConvId, false);
+      const thinkMs = this.computeThinkGapMs(boundConvId);
+      const ev = this.insertEvent({
+        convId: boundConvId,
+        turnId,
+        mcpSessionId: sid,
+        role: "tool",
+        kind: "tool",
+        content: summary.slice(0, 1500),
+        thinkMs,
+        toolName,
+        toolStatus: "running",
+        durationMs: 0,
+      });
+      return { convId: boundConvId, eventId: ev.id };
+    }
+
+    const tempId = this.nextPendingToolId--;
+    if (sid) {
+      const list = this.pendingToolsBySession.get(sid) ?? [];
+      list.push({
+        tempId,
+        mcpSessionId: sid,
+        toolName,
+        summary: summary.slice(0, 1500),
+        outputPreview: "",
+        toolStatus: "running",
+        durationMs: 0,
+        thinkMs: 0,
+        createdAt: new Date().toISOString(),
+        startedAtMs: Date.now(),
+      });
+      if (list.length > 40) list.splice(0, list.length - 40);
+      this.pendingToolsBySession.set(sid, list);
+    }
+    return { convId: `__staged__:${sid}`, eventId: tempId };
   }
 
   finishToolEvent(params: {
@@ -589,15 +720,31 @@ export class MirrorStore {
     durationMs: number;
     outputPreview: string;
   }): void {
+    const status: "done" | "error" = params.isError ? "error" : "done";
+    const durationMs = Math.max(0, Math.round(params.durationMs));
+    const preview = params.outputPreview.trim().slice(0, 800);
+
+    if (params.eventId < 0 || params.convId.startsWith("__staged__:")) {
+      const sid = params.convId.replace(/^__staged__:/, "");
+      const list = sid ? this.pendingToolsBySession.get(sid) : undefined;
+      if (list) {
+        const entry = list.find((t) => t.tempId === params.eventId);
+        if (entry) {
+          entry.toolStatus = status;
+          entry.durationMs = durationMs;
+          entry.outputPreview = preview;
+        }
+      }
+      this.markMcpActivity();
+      return;
+    }
+
     const existing = this.database.sqlite
       .prepare("select id, conv_id, turn_id, mcp_session_id, role, kind, content, thought_summary, think_ms, tool_name, created_at from mirror_events where id = ?")
       .get(params.eventId) as Record<string, unknown> | undefined;
     if (!existing) return;
 
-    const status = params.isError ? "error" : "done";
-    const durationMs = Math.max(0, Math.round(params.durationMs));
     const prevContent = String(existing.content ?? "");
-    const preview = params.outputPreview.trim().slice(0, 800);
     const mergedContent = preview ? `${prevContent}\n---\n${preview}` : prevContent;
     const now = new Date().toISOString();
 
@@ -632,7 +779,9 @@ export class MirrorStore {
     };
     this.broadcast({ type: "event_updated", convId: params.convId, event: updated });
     this.markMcpActivity();
-    this.syncToNativeDb(params.convId, { notifyReload: false });
+    // Do NOT flush tool-only steps to native .db yet; wait until mirror_append_message
+    // writes the final assistant reply so native .db never ends on dangling tools that
+    // force Antigravity UI to collapse previous replies into the "thinking/worked" block.
   }
 
   private mapConvRow(row: Record<string, unknown>): MirrorConversation {
@@ -743,7 +892,7 @@ export class MirrorStore {
     return false;
   }
 
-  callTool(name: string, args: Record<string, unknown> | undefined): BridgeToolCallResult {
+  callTool(name: string, args: Record<string, unknown> | undefined, mcpSessionId?: string): BridgeToolCallResult {
     if (name === "mirror_create_chat") {
       const title = typeof args?.title === "string" && args.title.trim() ? args.title.trim() : "Gemini 新对话";
       const linkedTitle = typeof args?.linked_title === "string" ? args.linked_title : undefined;
@@ -758,6 +907,7 @@ export class MirrorStore {
         userMessage,
         assistantReply,
         thoughtSummary,
+        mcpSessionId,
       });
       return {
         content: [
@@ -780,7 +930,7 @@ export class MirrorStore {
       const userMessage = typeof args?.user_message === "string" ? args.user_message : undefined;
       const assistantReply = typeof args?.assistant_reply === "string" ? args.assistant_reply : undefined;
       const thoughtSummary = typeof args?.thought_summary === "string" ? args.thought_summary : undefined;
-      const res = this.appendMessage({ convId, linkedTitle, userMessage, assistantReply, thoughtSummary });
+      const res = this.appendMessage({ convId, linkedTitle, userMessage, assistantReply, thoughtSummary, mcpSessionId });
       return {
         content: [
           {

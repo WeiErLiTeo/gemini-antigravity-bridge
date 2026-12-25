@@ -37,7 +37,7 @@ if pid == 0:
     if slave_fd > 2:
         os.close(slave_fd)
     agy_bash = os.path.join(os.environ.get("HOME", ""), "usr/bin/bash")
-    shell = next((p for p in (agy_bash, os.environ.get("SHELL", ""), "/system/bin/sh", "/bin/bash", "/bin/zsh", "/bin/sh") if p and os.path.exists(p)), "/system/bin/sh")
+    shell = next((p for p in (os.environ.get("SHELL", ""), "/bin/zsh", "/bin/bash", "/bin/sh", agy_bash, "/system/bin/sh") if p and os.path.exists(p)), "/bin/sh")
     os.execv(shell, [os.path.basename(shell), "-c", cmd])
 
 os.close(slave_fd)
@@ -394,9 +394,9 @@ export async function executeRunCommand(
     const shell =
       process.platform === "win32"
         ? process.env.COMSPEC || "cmd.exe"
-        : [agyBash, process.env.SHELL || "", "/system/bin/sh", "/bin/bash", "/bin/zsh", "/bin/sh"].find(
+        : [process.env.SHELL || "", "/bin/zsh", "/bin/bash", "/bin/sh", agyBash, "/system/bin/sh"].find(
             (p) => p && existsSync(p),
-          ) || "/system/bin/sh";
+          ) || "/bin/sh";
     const shellArgs = process.platform === "win32" ? ["/d", "/s", "/c", commandLine] : ["-c", commandLine];
     proc = spawn(shell, shellArgs, {
       cwd: ctx.workspace,

@@ -29,6 +29,8 @@ interface AuthorizationCodeRecord {
 }
 
 const CODE_TTL_MS = 5 * 60 * 1000;
+const AUTH_FAIL_WINDOW_MS = 15 * 60 * 1000;
+const AUTH_MAX_FAILS = 10;
 
 function randomToken(): string {
   return randomBytes(32).toString("base64url");
@@ -120,6 +122,7 @@ function requestedScopesAllowed(requested: string[], supported: string[]): boole
 export class SingleUserOAuthProvider implements OAuthServerProvider {
   readonly clientsStore: OAuthRegisteredClientsStore;
   private readonly codes = new Map<string, AuthorizationCodeRecord>();
+  private readonly failedAuthTimestamps: number[] = [];
   private readonly oauthStore: SqliteOAuthStore;
   private readonly resourceServerUrl: URL;
   private readonly allowedResourceUrls: Set<string>;
@@ -164,9 +167,28 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
       return;
     }
 
+    const nowMs = Date.now();
+    while (this.failedAuthTimestamps.length > 0 && nowMs - this.failedAuthTimestamps[0]! > AUTH_FAIL_WINDOW_MS) {
+      this.failedAuthTimestamps.shift();
+    }
+    if (this.failedAuthTimestamps.length >= AUTH_MAX_FAILS) {
+      res.status(429).setHeader("Content-Type", "text/html; charset=utf-8");
+      res.send(
+        formHtml({
+          error: "Too many failed authorization attempts. Please try again in 15 minutes.",
+          clientName: client.client_name ?? client.client_id,
+          scopes: params.scopes ?? this.config.scopes,
+          resource: params.resource,
+          fields: authorizationFormFields(client, params),
+        }),
+      );
+      return;
+    }
+
     const providedToken = String(res.req.body?.owner_token ?? "");
 
     if (!safeEquals(providedToken, this.config.ownerToken)) {
+      this.failedAuthTimestamps.push(nowMs);
       res.status(401).setHeader("Content-Type", "text/html; charset=utf-8");
       res.send(
         formHtml({
@@ -264,6 +286,16 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
   }
 
   async verifyAccessToken(token: string): Promise<AuthInfo> {
+    if (this.config.ownerToken && safeEquals(token, this.config.ownerToken)) {
+      return {
+        token,
+        clientId: "owner-bearer",
+        scopes: [...this.config.scopes],
+        expiresAt: Math.floor(Date.now() / 1000) + 3600,
+        resource: this.resourceServerUrl,
+      };
+    }
+
     const record = this.oauthStore.getAccessToken(hashToken(token));
 
     if (!record || record.expiresAt < Math.floor(Date.now() / 1000)) {

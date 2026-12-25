@@ -1,8 +1,13 @@
 (function () {
   "use strict";
 
+  // Allow hot-reload via "Refresh Scan" without leaving stale listeners/DOM
+  if (typeof window.__agyGeminiMirrorCleanup === "function") {
+    try { window.__agyGeminiMirrorCleanup(); } catch (_) {}
+  }
+
   var ID = "gemini-mirror";
-  var VERSION = "5.4.0";
+  var VERSION = "5.5.0";
   var BASE = "http://127.0.0.1:7676/local-mirror";
   var HEALTH_URL = "http://127.0.0.1:7676/healthz";
   var STATUS_URL = BASE + "/status";
@@ -202,7 +207,7 @@
       var dot = backdrop.querySelector("#agy-gm-st-dot");
       if (body) body.innerHTML = '<div class="agy-gm-muted">正在探测本地服务与公网隧道...</div>';
       if (dot) dot.className = "agy-gm-dot";
-      fetch(STATUS_URL, { cache: "no-store" })
+      fetchWithTimeout(STATUS_URL, { cache: "no-store" }, 9000)
         .then(function (r) { return r.ok ? r.json() : Promise.reject(new Error("HTTP " + r.status)); })
         .then(function (d) {
           currentMcpUrl = d.pagesUrl ? (d.pagesUrl + "/mcp") : "";
@@ -210,12 +215,17 @@
           var pubText = d.publicOk
             ? ("在线 · HTTP 200" + (typeof d.publicLatencyMs === "number" ? " (" + d.publicLatencyMs + "ms)" : ""))
             : ("异常 · HTTP " + (d.publicStatus || 0));
+          var disc = Number(d.disconnectCount || 0);
+          var discText = disc > 0
+            ? (disc + " 次" + (d.lastTunnelError ? " · " + d.lastTunnelError : ""))
+            : "0 次（稳定）";
           var html =
             row("公网链路", esc(pubText), d.publicOk ? "ok" : "err") +
             row("本地服务", d.localOk ? "在线 (127.0.0.1:7676)" : "离线", d.localOk ? "ok" : "err") +
             row("隧道模式", esc(formatModeLabel(d)), d.tunnelMode === "named" ? "ok" : "") +
             row("传输协议", esc(d.protocol ? d.protocol.toUpperCase() : "未知"), d.protocol === "http2" ? "ok" : "") +
-            row("看门狗", d.sidecarAlive ? "运行中 (sidecar)" : "未启动", d.sidecarAlive ? "ok" : "warn");
+            row("近期抖动", esc(discText), disc === 0 ? "ok" : (disc >= 3 ? "err" : "warn")) +
+            row("守护巡检", d.sidecarAlive ? "已启用 (daemon/sidecar)" : "未启动", d.sidecarAlive ? "ok" : "warn");
           if (d.tunnelUrl) {
             html += row("隧道地址", esc(d.tunnelUrl.replace(/^https?:\/\//, "")));
           }
@@ -225,7 +235,7 @@
           if (body) body.innerHTML = html;
         })
         .catch(function () {
-          fetch(HEALTH_URL, { cache: "no-store" })
+          fetchWithTimeout(HEALTH_URL, { cache: "no-store" }, 5000)
             .then(function (r) { return r.ok ? r.json() : Promise.reject(new Error("HTTP " + r.status)); })
             .then(function (d) {
               if (dot) dot.className = "agy-gm-dot is-warn";
@@ -303,7 +313,7 @@
     function loadLogs() {
       var pre = backdrop.querySelector("#agy-gm-log-pre");
       if (pre) pre.textContent = "正在读取日志...";
-      fetch(LOGS_URL, { cache: "no-store" })
+      fetchWithTimeout(LOGS_URL, { cache: "no-store" }, 7000)
         .then(function (r) { return r.ok ? r.json() : Promise.reject(new Error("HTTP " + r.status)); })
         .then(function (d) {
           var parts = [];
@@ -403,6 +413,19 @@
     if (document.hidden) {
       stopSse();
     } else if (!sse || sse.readyState !== 1) {
+      reconnectDelay = 3000;
+      connectSse();
+    }
+  }
+
+  function onHostPause() {
+    if (!mounted) return;
+    stopSse();
+  }
+
+  function onHostResume() {
+    if (!mounted || document.hidden) return;
+    if (!sse || sse.readyState !== 1) {
       reconnectDelay = 3000;
       connectSse();
     }
@@ -656,7 +679,7 @@
         labelEn: "Sync Native DB",
         run: function () {
           showToast("正在同步镜像记录到原生对话数据库...");
-          fetch(BASE + "/sync-native", { method: "POST", cache: "no-store" })
+          fetchWithTimeout(BASE + "/sync-native", { method: "POST", cache: "no-store" }, 12000)
             .then(function (r) { return r.ok ? r.json() : Promise.reject(new Error("HTTP " + r.status)); })
             .then(function (d) {
               var arr = Array.isArray(d.results) ? d.results : [];
@@ -693,6 +716,9 @@
         unsubs.push(ctx.on("agent:turn-end", function () { agentBusy = false; }));
       }
       document.addEventListener("visibilitychange", onVisibilityChange);
+      window.addEventListener("agy:host-pause", onHostPause);
+      window.addEventListener("agy:host-stop", onHostPause);
+      window.addEventListener("agy:host-resume", onHostResume);
       connectSse();
     },
 
@@ -701,6 +727,9 @@
       actionInFlight = false;
       clearPollTimers();
       document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("agy:host-pause", onHostPause);
+      window.removeEventListener("agy:host-stop", onHostPause);
+      window.removeEventListener("agy:host-resume", onHostResume);
       stopSse();
       for (var i = 0; i < unsubs.length; i++) {
         try { if (typeof unsubs[i] === "function") unsubs[i](); } catch (_) {}
@@ -711,6 +740,10 @@
         ctx.removeStyle();
       }
     }
+  };
+
+  window.__agyGeminiMirrorCleanup = function () {
+    try { pluginDef.unmount(null); } catch (_) {}
   };
 
   function registerNow() {

@@ -12,10 +12,11 @@ import express, { type NextFunction, type Request, type Response } from "express
 import { ActivityStore } from "./activity-store.js";
 import { createActivityWebRouter, WORKSPACE_WEB_PATH } from "./activity-web.js";
 import { AgyBridge, buildServerInstructions, loadLocalRulesSection, type BridgeToolCallResult } from "./agy-bridge.js";
+import { AGY_CONTEXT_TOOL_NAME, agyContextToolDefinition, callAgyContextTool } from "./agy-context-tool.js";
 import { CodeModeManager, codeModeToolDefinitions } from "./code-mode.js";
 import { loadConfig, type ServerConfig } from "./config.js";
 import { logEvent, requestIp, requestPath } from "./logger.js";
-import { createLocalMirrorRouter, LOCAL_MIRROR_PATH } from "./mirror-router.js";
+import { createLocalMirrorRouter, isDirectLoopback, LOCAL_MIRROR_PATH } from "./mirror-router.js";
 import { isMirrorTool, MirrorStore, mirrorToolDefinitions, summarizeToolArgs } from "./mirror-store.js";
 import { SingleUserOAuthProvider } from "./oauth-provider.js";
 import { shutdownHttpServer } from "./server-shutdown.js";
@@ -87,8 +88,15 @@ export async function createServer(
     await bridge.start();
   }
 
+  const homeDir = process.env.HOME || config.agy.agyHome;
+
   const codeMode = config.codeMode.enabled
-    ? new CodeModeManager(bridge, config.agy.holdMs)
+    ? new CodeModeManager(bridge, config.agy.holdMs, (name, args) => {
+        if (name === AGY_CONTEXT_TOOL_NAME) {
+          return callAgyContextTool(args, config.skills, homeDir);
+        }
+        return undefined;
+      })
     : undefined;
 
   const activityStore = config.activity.enabled || config.ui.enabled
@@ -97,13 +105,25 @@ export async function createServer(
 
   const mirrorStore = new MirrorStore(config.stateDir);
 
-  const discoveredSkills = discoverLocalSkills(config.skills);
-  const rulesSection = loadLocalRulesSection(process.env.HOME || config.agy.agyHome);
-  const instructions = buildServerInstructions(config.agy.holdMs, {
-    rulesSection,
-    skillsSection: formatSkillsForInstructions(discoveredSkills),
-    codeModeEnabled: Boolean(codeMode),
-  });
+  // Dynamic instructions cache (15s TTL) so rule/skill/plugin edits take effect without restarting server
+  let cachedInstructions = "";
+  let cachedInstructionsAt = 0;
+  const getLiveInstructions = (): string => {
+    const now = Date.now();
+    if (cachedInstructions && now - cachedInstructionsAt < 15_000) {
+      return cachedInstructions;
+    }
+    const skills = discoverLocalSkills(config.skills);
+    const rulesSection = loadLocalRulesSection(homeDir);
+    cachedInstructions = buildServerInstructions(config.agy.holdMs, {
+      rulesSection,
+      skillsSection: formatSkillsForInstructions(skills),
+      codeModeEnabled: Boolean(codeMode),
+    });
+    cachedInstructionsAt = now;
+    return cachedInstructions;
+  };
+  getLiveInstructions();
 
   app.use(
     mcpAuthRouter({
@@ -117,8 +137,16 @@ export async function createServer(
   );
 
   if (config.ui.enabled && activityStore) {
+    // Restrict /web activity dashboard to direct loopback to minimize public attack surface
     app.use(
       WORKSPACE_WEB_PATH,
+      (req, res, next) => {
+        if (!isDirectLoopback(req)) {
+          res.status(403).json({ ok: false, error: "Activity UI is restricted to local loopback" });
+          return;
+        }
+        next();
+      },
       createActivityWebRouter({
         ownerToken: config.oauth.ownerToken,
         activity: activityStore,
@@ -130,15 +158,7 @@ export async function createServer(
   app.use(LOCAL_MIRROR_PATH, createLocalMirrorRouter(mirrorStore));
 
   app.get("/healthz", (_req, res) => {
-    res.json({
-      ok: true,
-      name: "devspace-agy-bridge",
-      version: DEVSPACE_VERSION,
-      activeSessions: bridge.activeSessionCount(),
-      skillsCount: discoveredSkills.length,
-      codeMode: Boolean(codeMode),
-      webUi: config.ui.enabled,
-    });
+    res.json({ ok: true });
   });
 
   app.all("/mcp", async (req, res) => {
@@ -189,14 +209,14 @@ export async function createServer(
         { name: "devspace", version: DEVSPACE_VERSION },
         {
           capabilities: { tools: {} },
-          instructions,
+          instructions: getLiveInstructions(),
         },
       );
 
       mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
         const agyTools = await bridge.listTools();
         const extraTools = codeMode ? codeModeToolDefinitions(config.agy.holdMs) : [];
-        return { tools: [...agyTools, ...extraTools, ...mirrorToolDefinitions()] };
+        return { tools: [...agyTools, ...extraTools, agyContextToolDefinition(), ...mirrorToolDefinitions()] };
       });
 
       mcpServer.setRequestHandler(CallToolRequestSchema, async (callReq) => {
@@ -215,7 +235,9 @@ export async function createServer(
         }
         try {
           if (mirrorTool) {
-            result = mirrorStore.callTool(name, toolArgs);
+            result = mirrorStore.callTool(name, toolArgs, incomingSessionId);
+          } else if (name === AGY_CONTEXT_TOOL_NAME) {
+            result = callAgyContextTool(toolArgs, config.skills, homeDir);
           } else if (codeMode?.isCodeModeTool(name)) {
             result = await codeMode.callTool(incomingSessionId, name, toolArgs);
           } else {

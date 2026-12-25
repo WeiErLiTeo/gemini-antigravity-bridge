@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import type { MirrorConversation, MirrorEvent } from "./mirror-store.js";
 
@@ -117,7 +118,11 @@ function toFileUri(p: string): string {
   const clean = String(p || "").trim();
   if (!clean) return "";
   if (/^file:\/\//i.test(clean)) return clean;
-  return "file://" + clean;
+  try {
+    return pathToFileURL(clean).href;
+  } catch {
+    return "file://" + clean;
+  }
 }
 
 function guessMime(path: string): string {
@@ -133,7 +138,16 @@ function guessMime(path: string): string {
 }
 
 function extractLocalPath(text: string): string {
-  const m = String(text || "").match(/\/(?:data\/user\/0\/com\.agy\/files|sdcard|storage\/emulated\/0)\/[^\s"'\)\],]+/);
+  const home = homedir();
+  const s = String(text || "");
+  if (home) {
+    const idx = s.indexOf(home);
+    if (idx >= 0) {
+      const m = s.slice(idx).match(/^[^\s"'\)\],]+/);
+      if (m) return m[0];
+    }
+  }
+  const m = s.match(/(?:[A-Za-z]:\\[^\s"'\)\],]+|\/(?:Users|home|tmp|var|opt|srv|mnt)[^\s"'\)\],]+)/);
   return m ? m[0] : "";
 }
 
@@ -150,7 +164,7 @@ function extractUserImages(raw: string): { text: string; images: Array<{ alt: st
 
 function normalizeAssistantMarkdown(raw: string): string {
   let s = String(raw || "");
-  s = s.replace(/!\[([^\]]*)\]\((\/(?:data\/user\/0\/com\.agy\/files|sdcard|storage\/emulated\/0)[^)\s]*)\)/g, (_m, alt: string, p: string) => {
+  s = s.replace(/!\[([^\]]*)\]\((\/(?:Users|home|tmp|var|opt|data)[^)\s]*)\)/g, (_m, alt: string, p: string) => {
     return `![${alt}](${toFileUri(p)})`;
   });
   s = s.replace(/\[html:([^\]]+)\]\(([^)\s]+)\)/g, (_m, _label: string, p: string) => {
@@ -227,6 +241,7 @@ function encodeMirrorEventToStep(
     prParts.push(fBytes(6, tag));
     prParts.push(fBytes(8, md));
     prParts.push(fVarint(12, 2)); // STOP_REASON_STOP_PATTERN / normal completion
+    prParts.push(fBytes(15, tag));
     const prBuf = Buffer.concat(prParts);
     const payload = Buffer.concat([
       fVarint(1, 15),
@@ -265,7 +280,7 @@ function encodeMirrorEventToStep(
     const cmdLine = (ev.toolName ? `[${ev.toolName}] ` : "") + firstLine;
     const rcParts: Buffer[] = [
       fBytes(23, cmdLine),
-      fBytes(2, process.env.HOME || homedir()),
+      fBytes(2, homedir()),
       fVarint(6, ev.toolStatus === "error" ? 1 : 0),
     ];
     const payload = Buffer.concat([
@@ -800,14 +815,42 @@ export function syncConversationToAgyNativeDb(
     const maxRow = db.prepare("SELECT COALESCE(MAX(idx), -1) AS max_idx, COUNT(*) AS cnt FROM steps").get() as { max_idx: number; cnt: number };
     let nextIdx = Number(maxRow.max_idx) + 1;
 
+    // Hard guardrail against trailing tool pollution:
+    // Never write dangling tool steps after the last assistant reply into native .db,
+    // because Antigravity UI treats any PlannerResponse followed by tool steps as an
+    // intermediate "thinking/worked" block and collapses the entire reply!
+    let lastAssistantPos = -1;
+    let lastUserPos = -1;
+    for (let i = 0; i < events.length; i++) {
+      const ev = events[i]!;
+      if (ev.kind === "message" && ev.role === "assistant") lastAssistantPos = i;
+      if (ev.kind === "message" && ev.role === "user") lastUserPos = i;
+    }
+    const cutoffPos = Math.max(lastAssistantPos, lastUserPos);
+    const eligibleEvents = cutoffPos >= 0 ? events.slice(0, cutoffPos + 1) : [];
+
     // Group events cleanly: keep chronological order as recorded in mirror_events
     const insertStmt = db.prepare(
       "INSERT INTO steps(idx, step_type, status, has_subtrajectory, metadata, step_payload, step_format) VALUES(?, ?, ?, 0, ?, ?, 0)",
     );
 
     const toInsert: Array<{ idx: number; stepType: number; status: number; meta: Buffer; payload: Buffer; isUser: boolean; ms: number }> = [];
-    for (const ev of events) {
+    for (let i = 0; i < eligibleEvents.length; i++) {
+      const ev = eligibleEvents[i]!;
       if (existingEventIds.has(ev.id)) continue;
+      // Skip orphan tool events that have no following assistant reply in the same turn
+      if (ev.kind === "tool") {
+        let hasFollowingAssistant = false;
+        for (let j = i + 1; j < eligibleEvents.length; j++) {
+          const nxt = eligibleEvents[j]!;
+          if (nxt.kind === "message" && nxt.role === "user") break;
+          if (nxt.kind === "message" && nxt.role === "assistant") {
+            hasFollowingAssistant = true;
+            break;
+          }
+        }
+        if (!hasFollowingAssistant) continue;
+      }
       const encoded = encodeMirrorEventToStep(ev, trajId, cascadeId, nextIdx);
       if (!encoded) continue;
       const evMs = parseIsoMs(ev.createdAt);

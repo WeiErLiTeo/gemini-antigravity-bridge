@@ -1,13 +1,17 @@
 import { homedir } from "node:os";
-import { existsSync, statSync, readFileSync, writeFileSync, unlinkSync, mkdirSync, openSync } from "node:fs";
+import { existsSync, statSync, readFileSync, mkdirSync, openSync, closeSync, realpathSync } from "node:fs";
 import { spawn, execFileSync } from "node:child_process";
-import { resolve, join } from "node:path";
+import { resolve, join, sep } from "node:path";
 import express, { type Request, type Response, type NextFunction } from "express";
 import type { MirrorStore } from "./mirror-store.js";
 
 export const LOCAL_MIRROR_PATH = "/local-mirror";
 
-function isDirectLoopback(req: Request): boolean {
+const ALLOWED_LOCAL_ORIGIN_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i;
+
+const SENSITIVE_FILE_RE = /(?:^|[/\\])(?:\.devspace[/\\]|\.ssh[/\\]|\.cf_tunnel|\.admin_secret|\.shizuku_bridge_token|plugin-secrets\.json|byok-secrets\.json|auth\.json|\.env(?:\.|$)|id_ed25519|id_rsa|devspace\.sqlite(?:-(?:wal|shm))?$|conversation_summaries\.db(?:-(?:wal|shm))?$|[^/\\]+\.pem$|[^/\\]+\.key$)/i;
+
+export function isDirectLoopback(req: Request): boolean {
   const remote = req.socket.remoteAddress || "";
   const isLoopback = remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
   if (!isLoopback) return false;
@@ -23,19 +27,52 @@ function isDirectLoopback(req: Request): boolean {
   return true;
 }
 
+function isAllowedLocalOrigin(origin: string | undefined): boolean {
+  if (!origin) return true;
+  return ALLOWED_LOCAL_ORIGIN_RE.test(origin.trim());
+}
+
+function isAllowedLocalReferer(referer: string | undefined): boolean {
+  if (!referer) return true;
+  try {
+    const u = new URL(referer);
+    return ALLOWED_LOCAL_ORIGIN_RE.test(u.origin);
+  } catch {
+    return false;
+  }
+}
+
+function isPathInsideRoot(candidate: string, root: string): boolean {
+  if (candidate === root) return true;
+  const prefix = root.endsWith(sep) ? root : root + sep;
+  return candidate.startsWith(prefix);
+}
+
 export function createLocalMirrorRouter(store: MirrorStore): express.Router {
   const router = express.Router();
 
   router.use((req: Request, res: Response, next: NextFunction) => {
-    res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type");
-    if (req.method === "OPTIONS") {
-      res.status(204).end();
-      return;
-    }
     if (!isDirectLoopback(req)) {
       res.status(403).json({ ok: false, error: "Loopback access only" });
+      return;
+    }
+
+    const origin = req.header("origin");
+    const referer = req.header("referer");
+    if (!isAllowedLocalOrigin(origin) || !isAllowedLocalReferer(referer)) {
+      res.status(403).json({ ok: false, error: "Cross-origin access denied" });
+      return;
+    }
+
+    if (origin) {
+      res.setHeader("Access-Control-Allow-Origin", origin);
+      res.setHeader("Vary", "Origin");
+    }
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    if (req.method === "OPTIONS") {
+      res.status(204).end();
       return;
     }
     next();
@@ -88,9 +125,9 @@ export function createLocalMirrorRouter(store: MirrorStore): express.Router {
 
   router.get("/status", async (_req: Request, res: Response) => {
     const homeDir = process.env.HOME || homedir();
-    const stateDir = join(homeDir, ".local/share/devspace");
-    const tunnelLogPath = join(stateDir, "logs/tunnel.log");
-    const projectPath = join(homeDir, "cf-pages-mcp-proxy/.project");
+    const stateDir = join(homeDir, ".local", "share", "devspace");
+    const tunnelLogPath = join(stateDir, "logs", "tunnel.log");
+    const projectPath = join(homeDir, "cf-pages-mcp-proxy", ".project");
     const tokenPath = join(stateDir, ".cf_tunnel_token");
     const domainPath = join(stateDir, ".cf_tunnel_domain");
     const domainBakPath = join(stateDir, ".cf_tunnel_domain.bak");
@@ -107,26 +144,28 @@ export function createLocalMirrorRouter(store: MirrorStore): express.Router {
 
     let tunnelAlive = false;
     let tunnelKind: "cloudflared" | "pinggy" | "none" = "none";
-    try {
-      execFileSync("pgrep", ["-f", "cloudflared tunnel"], { stdio: "ignore", timeout: 1500 });
-      tunnelAlive = true;
-      tunnelKind = "cloudflared";
-    } catch {
-      try {
-        execFileSync("pgrep", ["-f", "a.pinggy.io"], { stdio: "ignore", timeout: 1500 });
-        tunnelAlive = true;
-        tunnelKind = "pinggy";
-      } catch {
-        tunnelAlive = false;
-      }
-    }
-
     let sidecarAlive = false;
-    try {
-      execFileSync("pgrep", ["-f", "start-mcp-sidecar"], { stdio: "ignore", timeout: 1500 });
-      sidecarAlive = true;
-    } catch {
-      sidecarAlive = false;
+    if (process.platform !== "win32") {
+      try {
+        execFileSync("pgrep", ["-f", "cloudflared tunnel"], { stdio: "ignore", timeout: 1500 });
+        tunnelAlive = true;
+        tunnelKind = "cloudflared";
+      } catch {
+        try {
+          execFileSync("pgrep", ["-f", "a.pinggy.io"], { stdio: "ignore", timeout: 1500 });
+          tunnelAlive = true;
+          tunnelKind = "pinggy";
+        } catch {
+          tunnelAlive = false;
+        }
+      }
+
+      try {
+        execFileSync("pgrep", ["-f", "start-mcp-sidecar"], { stdio: "ignore", timeout: 1500 });
+        sidecarAlive = true;
+      } catch {
+        sidecarAlive = false;
+      }
     }
 
     let namedDomain: string | null = null;
@@ -147,6 +186,8 @@ export function createLocalMirrorRouter(store: MirrorStore): express.Router {
     let protocol: string | null = null;
     let tunnelUrl: string | null = null;
     let tunnelMode: "named" | "quick" | "pinggy" | "none" = "none";
+    let disconnectCount = 0;
+    let lastTunnelError: string | null = null;
 
     if (tunnelKind === "cloudflared" && hasValidToken && namedDomain) {
       tunnelMode = "named";
@@ -169,6 +210,19 @@ export function createLocalMirrorRouter(store: MirrorStore): express.Router {
           protocol = protoMatches[protoMatches.length - 1][1];
         } else if (tunnelKind === "pinggy") {
           protocol = "ssh";
+        }
+        for (const line of raw.split(/\r?\n/)) {
+          if (
+            line.includes("Lost connection with the edge")
+            || line.includes("TLS handshake with edge error")
+            || line.includes("Unable to establish connection with Cloudflare edge")
+            || line.includes("Connection terminated")
+          ) {
+            disconnectCount += 1;
+            const mErr = line.match(/"error":"([^"]{1,120})"/);
+            const mMsg = line.match(/"message":"([^"]{1,120})"/);
+            lastTunnelError = (mErr?.[1] || mMsg?.[1] || "edge disconnected").slice(0, 100);
+          }
         }
       }
     } catch {
@@ -210,16 +264,21 @@ export function createLocalMirrorRouter(store: MirrorStore): express.Router {
       publicOk,
       publicStatus,
       publicLatencyMs,
+      disconnectCount,
+      lastTunnelError,
     });
   });
 
   router.get("/logs", (_req: Request, res: Response) => {
     const homeDir = process.env.HOME || homedir();
-    const logDir = join(homeDir, ".local/share/devspace/logs");
+    const logDir = join(homeDir, ".local", "share", "devspace", "logs");
     const redact = (text: string): string =>
       text
         .replace(/eyJ[A-Za-z0-9_-]{20,}/g, "[REDACTED_TOKEN]")
-        .replace(/(--token(?:=|\s+))[^\s"']+/g, "$1[REDACTED]");
+        .replace(/(--token(?:=|\s+))[^\s"']+/g, "$1[REDACTED]")
+        .replace(/(OWNER\s*:\s*)\S+/gi, "$1[REDACTED_OWNER_TOKEN]")
+        .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, "$1[REDACTED]")
+        .replace(/(cf[kua]_[A-Za-z0-9_-]{12,})/g, "[REDACTED_CF_KEY]");
     const tailFile = (filePath: string, maxLines: number): string[] => {
       try {
         if (!existsSync(filePath)) return [];
@@ -250,12 +309,11 @@ export function createLocalMirrorRouter(store: MirrorStore): express.Router {
     }
     const homeDir = process.env.HOME || homedir();
     const scriptPath = join(homeDir, scriptName);
-    const bashBin = join(homeDir, "usr/bin/bash");
     if (!existsSync(scriptPath)) {
       res.status(404).json({ ok: false, error: `Script not found: ${scriptPath}` });
       return;
     }
-    const logDir = join(homeDir, ".local/share/devspace/logs");
+    const logDir = join(homeDir, ".local", "share", "devspace", "logs");
     const logFile = join(logDir, "ui-ctl.log");
     try {
       mkdirSync(logDir, { recursive: true });
@@ -264,12 +322,15 @@ export function createLocalMirrorRouter(store: MirrorStore): express.Router {
       res.json({ ok: true, action, previousPid: currentPid, logFile });
       setTimeout(() => {
         try {
-          const child = spawn(existsSync(bashBin) ? bashBin : (process.env.SHELL || "/bin/sh"), [scriptPath], {
+          const shellBin = process.platform === "win32"
+            ? (process.env.COMSPEC || "cmd.exe")
+            : [process.env.SHELL || "", "/bin/bash", "/bin/sh", join(homeDir, "usr", "bin", "bash"), "/system/bin/sh"].find((p) => p && existsSync(p)) || "/bin/sh";
+          const shellArgs = process.platform === "win32" ? ["/c", scriptPath] : [scriptPath];
+          const child = spawn(shellBin, shellArgs, {
             cwd: homeDir,
             env: {
               ...process.env,
               HOME: homeDir,
-              PATH: `${join(homeDir, "usr/bin")}:${process.env.PATH || ""}`,
             },
             detached: true,
             stdio: ["ignore", outFd, outFd],
@@ -277,6 +338,8 @@ export function createLocalMirrorRouter(store: MirrorStore): express.Router {
           child.unref();
         } catch {
           // ignore detached spawn errors after response sent
+        } finally {
+          try { closeSync(outFd); } catch {}
         }
       }, 120);
     } catch (e) {
@@ -292,26 +355,32 @@ export function createLocalMirrorRouter(store: MirrorStore): express.Router {
     }
     const abs = resolve(rawPath);
     const baseHome = resolve(process.env.HOME || homedir());
-    const extraRoots = (process.env.LOCAL_MIRROR_EXTRA_ROOTS || "").split(",").map((v) => v.trim()).filter(Boolean).map((v) => resolve(v));
-    const allowed = abs.startsWith(baseHome + "/") || abs === baseHome || extraRoots.some((r) => abs.startsWith(r + "/") || abs === r);
-    if (!allowed) {
+    const extraRoots = (process.env.LOCAL_MIRROR_EXTRA_ROOTS || "")
+      .split(",")
+      .map((v) => v.trim())
+      .filter(Boolean)
+      .map((v) => resolve(v));
+    const roots = [baseHome, ...extraRoots];
+    const allowed = roots.some((r) => isPathInsideRoot(abs, r));
+    if (!allowed || SENSITIVE_FILE_RE.test(abs)) {
       res.status(403).json({ ok: false, error: "Forbidden path" });
       return;
-    }
-    if (!existsSync(abs) && existsSync(abs + ".b64")) {
-      try {
-        const b64 = readFileSync(abs + ".b64", "utf8").trim();
-        writeFileSync(abs, Buffer.from(b64, "base64"));
-        unlinkSync(abs + ".b64");
-      } catch {
-        // ignore decode error
-      }
     }
     if (!existsSync(abs) || !statSync(abs).isFile()) {
       res.status(404).json({ ok: false, error: "File not found" });
       return;
     }
-    res.sendFile(abs, { dotfiles: "allow" });
+    try {
+      const real = realpathSync(abs);
+      const realAllowed = roots.some((r) => isPathInsideRoot(real, r));
+      if (!realAllowed || SENSITIVE_FILE_RE.test(real)) {
+        res.status(403).json({ ok: false, error: "Forbidden path" });
+        return;
+      }
+      res.sendFile(real, { dotfiles: "allow" });
+    } catch {
+      res.status(404).json({ ok: false, error: "File not found" });
+    }
   });
 
   router.get("/stream", (req: Request, res: Response) => {

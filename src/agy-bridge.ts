@@ -109,14 +109,13 @@ export function loadLocalRulesSection(homeDir: string): string {
       ruleFiles = _rulesReaddirSync(rulesDir).filter((f) => f.endsWith(".md")).sort();
     }
   } catch {}
-  const rulesList = ruleFiles.length > 0 ? ruleFiles.join(", ") : "none";
   return [
     "Workspace Rules (synced with local Antigravity):",
-    "- Follow project AGENTS.md / CLAUDE.md and local rules before making changes.",
+    "- Follow project AGENTS.md / CLAUDE.md and local user rules before making changes.",
     "- Keep workspace clean; ask before deleting/moving user files or running destructive commands.",
     "- Embed local media/files in mirrored chats via `http://127.0.0.1:7676/local-mirror/file?path=<abs>`.",
     "- NEVER echo tokens, passwords, or private keys in logs or replies.",
-    `- Full rules: \`${homeDir}/.gemini/config/AGENTS.md\` & \`rules/\` (${rulesList}).`,
+    `- Live user rules (${ruleFiles.length}), plugin skills & settings: call \`agy_get_context\`.`,
   ].join("\n");
 }
 

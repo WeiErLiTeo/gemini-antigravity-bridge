@@ -7,6 +7,7 @@ export interface DiscoveredSkill {
   name: string;
   description: string;
   path: string;
+  source: string;
 }
 
 export interface SkillsDiscoveryConfig {
@@ -14,29 +15,77 @@ export interface SkillsDiscoveryConfig {
   paths: string[];
 }
 
-const MAX_DESCRIPTION_CHARS = 160;
-const MAX_SKILLS_PROMPT_CHARS = 4_500;
+function loadEnabledPluginFlags(home: string): Map<string, boolean> {
+  const map = new Map<string, boolean>();
+  const cfgPath = join(home, ".gemini", "config", "config.json");
+  try {
+    if (!existsSync(cfgPath)) return map;
+    const raw = JSON.parse(readFileSync(cfgPath, "utf8")) as { plugins?: Record<string, { enabled?: unknown }> };
+    if (raw?.plugins && typeof raw.plugins === "object") {
+      for (const [id, info] of Object.entries(raw.plugins)) {
+        if (info && typeof info === "object" && "enabled" in info) {
+          map.set(id, Boolean(info.enabled));
+        } else {
+          map.set(id, true);
+        }
+      }
+    }
+  } catch {
+    // ignore malformed config.json
+  }
+  return map;
+}
 
 export function discoverLocalSkills(config: SkillsDiscoveryConfig): DiscoveredSkill[] {
   if (!config.enabled) return [];
 
   const home = homedir();
-  const candidates = [
-    ...config.paths.map((p) => resolve(expandHomePath(p))),
-    join(home, ".gemini", "config", "skills"),
-    join(home, ".gemini", "antigravity-app", "skills"),
-    join(home, ".agents", "skills"),
-    join(home, ".claude", "skills"),
-    join(home, ".codex", "skills"),
-    join(home, ".devspace", "skills"),
+  const candidates: Array<{ root: string; source: string }> = [
+    ...config.paths.map((p) => ({ root: resolve(expandHomePath(p)), source: "user" })),
+    { root: join(home, ".gemini", "config", "skills"), source: "user" },
+    { root: join(home, ".gemini", "antigravity-app", "skills"), source: "user" },
+    { root: join(home, ".agents", "skills"), source: "user" },
+    { root: join(home, ".claude", "skills"), source: "user" },
+    { root: join(home, ".codex", "skills"), source: "user" },
+    { root: join(home, ".devspace", "skills"), source: "user" },
   ];
+
+  // Also scan enabled plugins' skills directories (~/.gemini/config/plugins/<id>/skills)
+  const pluginsDir = join(home, ".gemini", "config", "plugins");
+  if (existsSync(pluginsDir)) {
+    const enabledMap = loadEnabledPluginFlags(home);
+    try {
+      for (const pluginId of readdirSync(pluginsDir).sort()) {
+        if (pluginId.startsWith(".")) continue;
+        if (enabledMap.has(pluginId) && !enabledMap.get(pluginId)) continue;
+        const pSkills = join(pluginsDir, pluginId, "skills");
+        if (existsSync(pSkills)) {
+          candidates.push({ root: pSkills, source: `plugin:${pluginId}` });
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
 
   const visitedDirs = new Set<string>();
   const skillsByName = new Map<string, DiscoveredSkill>();
 
-  for (const root of candidates) {
+  for (const { root, source } of candidates) {
     if (!existsSync(root) || visitedDirs.has(root)) continue;
     visitedDirs.add(root);
+
+    // Support direct skills/SKILL.md (e.g. android-cli-plugin/skills/SKILL.md)
+    const rootSkillFile = join(root, "SKILL.md");
+    if (existsSync(rootSkillFile)) {
+      try {
+        const fallback = source.startsWith("plugin:") ? source.slice("plugin:".length) : basename(root);
+        const parsed = parseSkillMarkdown(readFileSync(rootSkillFile, "utf8"), fallback, rootSkillFile, source);
+        if (!skillsByName.has(parsed.name)) {
+          skillsByName.set(parsed.name, parsed);
+        }
+      } catch {}
+    }
 
     let entries: string[];
     try {
@@ -58,7 +107,7 @@ export function discoverLocalSkills(config: SkillsDiscoveryConfig): DiscoveredSk
       if (!existsSync(skillFile)) continue;
 
       try {
-        const parsed = parseSkillMarkdown(readFileSync(skillFile, "utf8"), basename(skillDir), skillFile);
+        const parsed = parseSkillMarkdown(readFileSync(skillFile, "utf8"), basename(skillDir), skillFile, source);
         if (!skillsByName.has(parsed.name)) {
           skillsByName.set(parsed.name, parsed);
         }
@@ -73,19 +122,23 @@ export function discoverLocalSkills(config: SkillsDiscoveryConfig): DiscoveredSk
 
 export function formatSkillsForInstructions(skills: readonly DiscoveredSkill[]): string {
   if (skills.length === 0) return "";
-  const names = skills.map((s) => s.name).join(", ");
-  return `Local skills (~/.gemini/config/skills/<name>/SKILL.md, read_file on match): ${names}.`;
+  const userSkills = skills.filter((s) => s.source === "user").map((s) => s.name);
+  const pluginCount = skills.filter((s) => s.source.startsWith("plugin:")).length;
+  const parts: string[] = [];
+  if (userSkills.length > 0) parts.push(`User skills(${userSkills.length}): ${userSkills.join(", ")}`);
+  if (pluginCount > 0) parts.push(`Plugin skills(${pluginCount}): call agy_get_context(section="skills")`);
+  return `${parts.join(" | ")}. Load any SKILL.md via \`agy_get_context(skill_name=...)\`.`;
 }
 
-function parseSkillMarkdown(raw: string, fallbackName: string, skillPath: string): DiscoveredSkill {
+function parseSkillMarkdown(raw: string, fallbackName: string, skillPath: string, source: string): DiscoveredSkill {
   const normalized = raw.replace(/\r\n/g, "\n");
   if (!normalized.startsWith("---\n")) {
-    return { name: fallbackName, description: firstParagraph(normalized), path: skillPath };
+    return { name: fallbackName, description: firstParagraph(normalized), path: skillPath, source };
   }
 
   const endIdx = normalized.indexOf("\n---\n", 4);
   if (endIdx < 0) {
-    return { name: fallbackName, description: firstParagraph(normalized), path: skillPath };
+    return { name: fallbackName, description: firstParagraph(normalized), path: skillPath, source };
   }
 
   const frontmatter = normalized.slice(4, endIdx);
@@ -124,6 +177,7 @@ function parseSkillMarkdown(raw: string, fallbackName: string, skillPath: string
     name,
     description: description.replace(/\s+/g, " ").trim(),
     path: skillPath,
+    source,
   };
 }
 

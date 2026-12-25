@@ -1,6 +1,6 @@
 {
   "name": "gemini-antigravity-bridge",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "MCP server, Antigravity UI extension, and Cloudflare Pages proxy for connecting remote MCP clients to a local workspace.",
   "repository": {
     "type": "git",
